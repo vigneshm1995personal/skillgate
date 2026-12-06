@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,6 +11,52 @@ import yaml
 
 from skillgate_ai.gate import CheckResult
 from skillgate_ai.optimize.second_judge import SecondVerdict
+
+
+def jev_result(
+    passed: bool,
+    conf: float | Mapping[str, float],
+    *,
+    reason: str = "r",
+    cost: float = 0.02,
+    tokens: int = 1500,
+) -> dict[str, Any]:
+    pass_choices = {
+        "task_completion": "fully completed",
+        "correctness": "correct",
+        "instruction_adherence": "fully followed",
+        "evidence_action_validity": "fully supported",
+        "result_quality": "clear and complete",
+    }
+    fail_choice = "not met"
+    answers: dict[str, Any] = {}
+    for key, choice in pass_choices.items():
+        if key == "correctness" and not passed:
+            choice = fail_choice
+        c_conf = float(conf.get(key, 0.5)) if isinstance(conf, Mapping) else float(conf)
+        answers[key] = {"choice": choice, "confidence": c_conf, "reason": reason}
+    return {
+        "report": {
+            "tasks": [
+                {
+                    "passed": passed,
+                    "judge": {
+                        "status": "completed",
+                        "passed": passed,
+                        "answers": answers,
+                        "reasons": [reason],
+                    },
+                    "usage": {
+                        "tokens_in": tokens // 2,
+                        "tokens_out": tokens // 2,
+                        "tokens_total": tokens,
+                        "cost_usd": cost,
+                    },
+                }
+            ]
+        },
+        "exit_code": 0 if passed else 1,
+    }
 
 
 def _default_result(*, exit_code: int = 0, cost: float = 0.02) -> CheckResult:
@@ -33,14 +80,20 @@ class FakeRunner:
     """Scripted runner: key (candidate_sha, case_id, run_index) -> exit_code or dict."""
 
     script: dict[tuple[object, ...], int | dict[str, Any]] = field(default_factory=dict)
+    model_script: dict[tuple[str, str, int | str], int | dict[str, Any]] = field(
+        default_factory=dict
+    )
     default_exit: int = 0
     calls: int = 0
     seen: list[tuple[str, str, int]] = field(default_factory=list)
+    models_seen: list[tuple[str | None, str | None]] = field(default_factory=list)
 
     run_index_by_case: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def __call__(self, pack, **kwargs):
-        del kwargs
+        harness = kwargs.get("harness")
+        model = kwargs.get("model")
+        self.models_seen.append((harness, model))
         self.calls += 1
         skill_path = pack / "SKILL.md"
         text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
@@ -57,7 +110,20 @@ class FakeRunner:
         self.run_index_by_case[ri_key] = run_index + 1
         key = (sha, case_id, run_index)
         self.seen.append(key)
-        raw = self.script.get(key)
+        raw = None
+        if self.model_script:
+            mkey = f"{harness}:{model}" if harness else str(model or "")
+            for mk in (
+                (mkey, case_id, run_index),
+                (mkey, case_id, "*"),
+                (mkey, "*", run_index),
+                (mkey, "*", "*"),
+            ):
+                raw = self.model_script.get(mk)
+                if raw is not None:
+                    break
+        if raw is None:
+            raw = self.script.get(key)
         if raw is None:
             raw = self.script.get(("*", case_id, run_index))
         if raw is None:
@@ -79,6 +145,7 @@ class FakeSecondJudge:
     auth_fail: bool = False
     fail_ids: frozenset[str] = frozenset()
     disagree_ids: frozenset[str] = frozenset()
+    fail_pairs: frozenset[tuple[str, str | None]] = frozenset()
     calls: int = 0
     probe_args: list[str] = field(default_factory=list)
 
@@ -89,8 +156,9 @@ class FakeSecondJudge:
             raise JudgeAuthError("run cursor-agent login", exit_code=2)
 
     def verdict(self, rec, run) -> SecondVerdict:
-        del run
         self.calls += 1
+        if (rec.id, run.model) in self.fail_pairs or (rec.id, None) in self.fail_pairs:
+            return SecondVerdict(False, "fail", False, 0.02, 100, False)
         if rec.id in self.disagree_ids:
             return SecondVerdict(False, "disagree", False, 0.02, 100, False)
         if rec.id in self.fail_ids:

@@ -4,16 +4,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from optimize_build_util import build_cfg
 from optimize_fakes import FakeRunner, FakeSecondJudge
 from optimize_fixtures_util import _expanded_sidecar
 
 from skillgate_ai.case_pack.models import PackCase
 from skillgate_ai.optimize.cases import CaseRecord, records_from_pack
-from skillgate_ai.optimize.config import build_config
 from skillgate_ai.optimize.run import run_optimize
 from skillgate_ai.optimize.run_cache import (
     CacheContext,
     RunStore,
+    held_out_judge_label,
 )
 from skillgate_ai.optimize.scoring import CaseRun
 from skillgate_ai.optimize.second_judge import SecondVerdict
@@ -76,6 +77,42 @@ def _run(case_id: str = "c1", run_index: int = 0) -> CaseRun:
         latency_sec=0.1,
         model=None,
     )
+
+
+def test_key_scores_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "c.jsonl"
+    store = RunStore(path, _ctx(), ttl_days=7)
+    rec = _sample_rec()
+    ks = ({"key": "correctness", "choice": "correct", "p": 0.9, "passed": True},)
+    run = CaseRun(
+        case_id="c1",
+        run_index=0,
+        passed=True,
+        det_passed=True,
+        errored=False,
+        failures=(),
+        judge_reasons=(),
+        outputs=(),
+        transcript_tail="",
+        tokens_in=1,
+        tokens_out=1,
+        tokens_total=2,
+        agent_cost_usd=0.02,
+        judge_cost_usd=None,
+        latency_sec=0.1,
+        model=None,
+        key_scores=ks,
+        confidence_score=0.9,
+        confidence_source="jev",
+    )
+    store.put(rec, 0, None, run)
+    store.flush()
+    got = RunStore(path, _ctx(), ttl_days=7).get(rec, 0, None)
+    assert got is not None
+    assert got.confidence_score == 0.9
+    assert got.confidence_source == "jev"
+    assert len(got.key_scores) == 1
+    assert got.key_scores[0]["key"] == "correctness"
 
 
 def test_store_roundtrip_with_second_verdict(tmp_path: Path) -> None:
@@ -182,7 +219,7 @@ def test_second_optimize_run_reuses_baseline_and_held_out_verdicts(
         "screen": False,
         "optimizer_model": "claude:claude-sonnet-5-5",
     }
-    cfg = build_config(EXPANDED, {**base_cli, "out": str(tmp_path / "out1")})
+    cfg = build_cfg(EXPANDED, {**base_cli, "out": str(tmp_path / "out1")})
     exp, pack, role_map, kinds = _expanded_sidecar()
     authored = records_from_pack(exp, pack, role_map, kinds=kinds, origin="authored")
     n_auth = len(authored)
@@ -194,7 +231,7 @@ def test_second_optimize_run_reuses_baseline_and_held_out_verdicts(
     judge1_calls = judge1.calls
     agent1 = out1.report["spend"]["by_kind"]["agent_run"] if out1.report else 0.0
 
-    cfg2 = build_config(EXPANDED, {**base_cli, "out": str(tmp_path / "out2")})
+    cfg2 = build_cfg(EXPANDED, {**base_cli, "out": str(tmp_path / "out2")})
     runner2 = FakeRunner()
     judge2 = FakeSecondJudge()
     out2 = run_optimize(cfg2, runner=runner2, judge2=judge2, echo=lambda _s: None)
@@ -257,7 +294,7 @@ def test_no_cache_flag_disables_read_and_write(
     }
     runner1 = FakeRunner()
     run_optimize(
-        build_config(EXPANDED, cli),
+        build_cfg(EXPANDED, cli),
         runner=runner1,
         judge2=FakeSecondJudge(),
         echo=lambda _s: None,
@@ -265,7 +302,7 @@ def test_no_cache_flag_disables_read_and_write(
     assert not cache_file.exists()
     runner2 = FakeRunner()
     run_optimize(
-        build_config(EXPANDED, {**cli, "out": str(tmp_path / "out2")}),
+        build_cfg(EXPANDED, {**cli, "out": str(tmp_path / "out2")}),
         runner=runner2,
         judge2=FakeSecondJudge(),
         echo=lambda _s: None,
@@ -276,7 +313,7 @@ def test_no_cache_flag_disables_read_and_write(
 def test_dry_run_never_writes_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cache_file = tmp_path / "c.jsonl"
     monkeypatch.setattr("skillgate_ai.optimize.run_cache.cache_path", lambda _p: cache_file)
-    cfg = build_config(
+    cfg = build_cfg(
         EXPANDED,
         {
             "dry_run": True,
@@ -287,3 +324,65 @@ def test_dry_run_never_writes_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     run_optimize(cfg, runner=FakeRunner(), judge2=FakeSecondJudge(), echo=lambda _s: None)
     assert not cache_file.exists()
+
+
+def _cfg_held_out(raw: str, tmp_path: Path):
+    return build_cfg(
+        EXPANDED,
+        {
+            "dry_run": True,
+            "budget_usd": 50,
+            "out": str(tmp_path / "o"),
+            "held_out_judge": raw,
+        },
+    )
+
+
+def test_held_out_judge_label_tracks_bank_identity(tmp_path: Path) -> None:
+    or_clef = held_out_judge_label(_cfg_held_out("openrouter:cloudflare/clef", tmp_path / "or"))
+    clef = held_out_judge_label(_cfg_held_out("clef", tmp_path))
+    flash = held_out_judge_label(_cfg_held_out("clef-flash", tmp_path))
+    grok = held_out_judge_label(_cfg_held_out("cursor-agent:grok-4.7-high", tmp_path / "g"))
+    assert or_clef == "openrouter:cloudflare/clef"
+    assert clef == "clef:clef"
+    assert flash == "clef:clef-flash"
+    assert grok == "cursor-agent:grok-4.7-high"
+    assert len({or_clef, clef, flash, grok}) == 4
+
+
+def test_store_second_dropped_when_bank_judge_model_differs(tmp_path: Path) -> None:
+    path = tmp_path / "c.jsonl"
+    store = RunStore(path, _ctx(held_out_judge="clef:clef"), ttl_days=7)
+    rec = _sample_rec()
+    run = _run()
+    run.second = SecondVerdict(True, "ok", False, 0.01, 10, False)
+    store.put(rec, 0, None, run)
+    store.flush()
+    other = RunStore(path, _ctx(held_out_judge="clef:clef-flash"), ttl_days=7)
+    got = other.get(rec, 0, None)
+    assert got is not None
+    assert got.second is None
+
+
+def test_second_roundtrip_keeps_confidence() -> None:
+    from skillgate_ai.optimize.run_cache import _second_from_json, _second_to_json
+
+    original = SecondVerdict(True, "ok", False, 0.001, 10, False, 0.9, "jev")
+    assert _second_from_json(_second_to_json(original)) == original
+
+
+def test_second_from_json_legacy_row_defaults_binary() -> None:
+    from skillgate_ai.optimize.run_cache import _second_from_json
+
+    row = {
+        "passed": True,
+        "reason": "ok",
+        "errored": False,
+        "usd": 0.0,
+        "tokens": 0,
+        "estimated": False,
+    }
+    v = _second_from_json(row)
+    assert v is not None
+    assert v.confidence is None
+    assert v.confidence_source == "binary"

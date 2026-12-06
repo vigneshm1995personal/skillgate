@@ -6,10 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from optimize_build_util import build_cfg
 from optimize_fakes import FakeRunner, FakeSecondJudge
 
 from skillgate_ai.errors import IngestError, SkillGateError
-from skillgate_ai.optimize.config import build_config
 from skillgate_ai.optimize.run import run_optimize
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "optimize"
@@ -17,7 +17,7 @@ EXPANDED = FIXTURES / "expanded" / "payroll-prep"
 
 
 def test_run_optimize_skill_gate_error_writes_aborted_report(tmp_path: Path) -> None:
-    cfg = build_config(
+    cfg = build_cfg(
         EXPANDED,
         {
             "dry_run": False,
@@ -70,7 +70,7 @@ def test_preflight_kind_split_refusal_dry_run_exit_2_no_paid_calls(
 
     monkeypatch.setattr("skillgate_ai.optimize.run.records_from_pack", fake_records)
     monkeypatch.setattr("skillgate_ai.optimize.run.split_cases", fail_split)
-    cfg = build_config(
+    cfg = build_cfg(
         EXPANDED,
         {
             "dry_run": True,
@@ -92,13 +92,12 @@ def test_preflight_kind_split_refusal_dry_run_exit_2_no_paid_calls(
 
 
 def _eval_state(tmp_path, monkeypatch):
-    from skillgate_ai.optimize.config import build_config
     from skillgate_ai.optimize.editable import candidate_sha, changed_paths
     from skillgate_ai.optimize.gates import GateOutcome, ReasonCode
     from skillgate_ai.optimize.run import Candidate, preflight
     from skillgate_ai.optimize.scoring import Scorer
 
-    cfg = build_config(
+    cfg = build_cfg(
         EXPANDED,
         {
             "dry_run": False,
@@ -115,6 +114,14 @@ def _eval_state(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("skillgate_ai.optimize.run.check_candidate_shape", lambda *a, **k: None)
     monkeypatch.setattr("skillgate_ai.optimize.run.check_fixture_text", lambda *a, **k: ([], None))
+    monkeypatch.setattr(
+        "skillgate_ai.optimize.run.win_gate",
+        lambda *a, **k: GateOutcome(True, ReasonCode.OK, "win", {}),
+    )
+    monkeypatch.setattr(
+        "skillgate_ai.optimize.run.held_out_gate",
+        lambda *a, **k: GateOutcome(True, ReasonCode.OK, "held_out", {}),
+    )
     monkeypatch.setattr(
         "skillgate_ai.optimize.run.win_gate",
         lambda *a, **k: GateOutcome(True, ReasonCode.OK, "win", {}),
@@ -155,10 +162,10 @@ def test_evaluate_candidate_budget_stop_before_second_judge(tmp_path, monkeypatc
     st, cand, scorer, judge, _n_held = _eval_state(tmp_path, monkeypatch)
     orig_check = st.ledger.check
 
-    def wrap(kind):
+    def wrap(kind, **kwargs):
         if kind == "second_judge":
             raise BudgetStop("cap")
-        return orig_check(kind)
+        return orig_check(kind, **kwargs)
 
     monkeypatch.setattr(st.ledger, "check", wrap)
     with pytest.raises(BudgetStop):
@@ -170,7 +177,7 @@ def test_final_reserve_released_before_after_runs(tmp_path, monkeypatch) -> None
     from skillgate_ai.optimize.budget import SpendLedger
     from skillgate_ai.optimize.gates import GateOutcome, ReasonCode
 
-    cfg = build_config(
+    cfg = build_cfg(
         EXPANDED,
         {
             "dry_run": False,
@@ -212,3 +219,89 @@ def test_final_reserve_released_before_after_runs(tmp_path, monkeypatch) -> None
     assert outcome.report["label"] == "RECOMMENDED"
     assert release_calls, "expected release_reserve before after_runs"
     assert release_calls[0] > 0
+
+
+def test_existing_goals_unaffected_by_ladder(tmp_path, monkeypatch) -> None:
+    from optimize_fakes import FakeRunner, FakeSecondJudge
+
+    # performance path with candidate
+    cfg = build_cfg(
+        FIXTURES / "expanded" / "payroll-prep",
+        {
+            "dry_run": False,
+            "budget_usd": 50,
+            "out": str(tmp_path / "perf"),
+            "goal": "performance",
+            "runs": 1,
+            "candidate": str(FIXTURES / "human-fix"),
+            "screen": False,
+            "optimizer_model": "claude:claude-sonnet-5-5",
+        },
+    )
+    monkeypatch.setattr("skillgate_ai.optimize.run.check_candidate_shape", lambda *a, **k: None)
+    monkeypatch.setattr("skillgate_ai.optimize.run.check_fixture_text", lambda *a, **k: ([], None))
+    monkeypatch.setattr(
+        "skillgate_ai.optimize.sweep.final_sweep",
+        lambda *a, **k: __import__(
+            "skillgate_ai.optimize.gates", fromlist=["GateOutcome", "ReasonCode"]
+        ).GateOutcome(
+            True,
+            __import__("skillgate_ai.optimize.gates", fromlist=["ReasonCode"]).ReasonCode.OK,
+            "sweep",
+            {},
+        ),
+    )
+    out = run_optimize(cfg, runner=FakeRunner(), judge2=FakeSecondJudge(), echo=lambda _s: None)
+    assert out.report is not None
+    assert "confidence" not in out.report
+    assert "ladder" not in out.report
+    assert "overfitting" not in out.report
+    assert out.report["models"]["recommended_model"] is None
+
+    # cost goal
+    cfg_cost = build_cfg(
+        FIXTURES / "expanded" / "payroll-prep",
+        {
+            "dry_run": False,
+            "budget_usd": 50,
+            "out": str(tmp_path / "cost"),
+            "goal": "cost",
+            "runs": 1,
+            "candidate": str(FIXTURES / "human-fix"),
+            "screen": False,
+            "optimizer_model": "claude:claude-sonnet-5-5",
+        },
+    )
+    out_cost = run_optimize(
+        cfg_cost,
+        runner=FakeRunner(),
+        judge2=FakeSecondJudge(),
+        echo=lambda _s: None,
+    )
+    assert out_cost.report is not None
+    assert "ladder" not in out_cost.report
+    assert "overfitting" not in out_cost.report
+
+    # model goal
+    cfg_model = build_cfg(
+        FIXTURES / "expanded" / "payroll-prep",
+        {
+            "dry_run": False,
+            "budget_usd": 50,
+            "out": str(tmp_path / "model"),
+            "goal": "model",
+            "model_ladder": "claude:haiku",
+            "runs": 1,
+            "candidate": str(FIXTURES / "human-fix"),
+            "screen": False,
+            "optimizer_model": "claude:claude-sonnet-5-5",
+        },
+    )
+    out_model = run_optimize(
+        cfg_model,
+        runner=FakeRunner(),
+        judge2=FakeSecondJudge(),
+        echo=lambda _s: None,
+    )
+    assert out_model.report is not None
+    assert "ladder" not in out_model.report

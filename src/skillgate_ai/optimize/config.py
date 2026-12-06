@@ -11,12 +11,24 @@ from typing import Any, Literal, cast
 import yaml
 
 from skillgate_ai.errors import SkillGateError
+from skillgate_ai.optimize.agent_model import (
+    AgentModelSource,
+    merge_yaml_models_with_cli,
+    parse_place_equivalents,
+    resolve_agent_model,
+    resolve_agent_run_usd,
+)
+from skillgate_ai.optimize.ladder_config import (
+    LadderRung,
+    parse_ladder_rung,  # noqa: F401
+    parse_ladder_rungs,
+)
 from skillgate_ai.paths import config_root_for, is_skill_pack
 
 DEFAULT_OPTIMIZER = "claude:claude-sonnet-5-5"
 OptimizerSource = Literal["default", "config", "flag"]
 
-Goal = Literal["performance", "cost", "model"]
+Goal = Literal["performance", "cost", "model", "ladder"]
 Role = Literal["trap", "guard"]
 CaseKind = Literal["normal", "edge", "failure"]
 _VALID_CASE_KINDS = frozenset({"normal", "edge", "failure"})
@@ -39,10 +51,27 @@ KNOWN_YAML_KEYS = frozenset(
 )
 
 
+DEFAULT_HELD_OUT_JUDGE = "openrouter:cloudflare/clef"
+HELD_OUT_BANK_IDS: dict[str, tuple[str, str]] = {
+    "openrouter:cloudflare/clef": ("openrouter", "cloudflare/clef"),
+    "openrouter:cloudflare/clef-flash": ("openrouter", "cloudflare/clef-flash"),
+    "clef": ("clef", "clef"),
+    "clef:clef": ("clef", "clef"),
+    "clef-flash": ("clef", "clef-flash"),
+    "clef:clef-flash": ("clef", "clef-flash"),
+}
+HELD_OUT_JUDGE_HINT = (
+    "Use openrouter:cloudflare/clef (default) or openrouter:cloudflare/clef-flash, "
+    "or clef / clef-flash via Cloudflare directly. "
+    "claude:<model> and cursor-agent:<model> still work as opt-in reasoning judges."
+)
+
+
 @dataclass(frozen=True)
 class RoleSpec:
     cli: Literal["claude", "cursor-agent"] | None
     model: str
+    provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,7 +120,11 @@ class OptimizeConfig:
     cache_ttl_days: float = 7.0
     adaptive_repeats: bool = True
     optimizer_source: OptimizerSource = "default"
+    variant_source: OptimizerSource = "default"
+    agent_model_source: AgentModelSource = "flag"
     cursor_agent_bin: str = "agent"
+    ladder_rungs: tuple[LadderRung, ...] = ()
+    refix_per_rung: bool = False
 
 
 def parse_role_spec(raw: str) -> RoleSpec:
@@ -104,6 +137,29 @@ def parse_role_spec(raw: str) -> RoleSpec:
             raise SkillGateError(f"Unknown CLI in role spec: {cli_s}", exit_code=2)
         return RoleSpec(cli=cli_s, model=model.strip())  # type: ignore[arg-type]  # CLI slug from user YAML
     return RoleSpec(cli=None, model=text)
+
+
+def parse_held_out_judge(raw: str) -> RoleSpec:
+    text = (raw or "").strip()
+    low = text.lower()
+    if low in HELD_OUT_BANK_IDS:
+        provider, model = HELD_OUT_BANK_IDS[low]
+        return RoleSpec(cli=None, model=model, provider=provider)
+    if low.startswith("claude:") or low.startswith("cursor-agent:"):
+        return parse_role_spec(text)
+    raise SkillGateError(
+        f"Unknown held-out judge: {text or '(empty)'}.",
+        hint=HELD_OUT_JUDGE_HINT,
+        exit_code=2,
+    )
+
+
+def held_out_judge_kind(spec: RoleSpec) -> Literal["decision", "reasoning"]:
+    return "decision" if spec.provider is not None else "reasoning"
+
+
+def held_out_judge_confidence(spec: RoleSpec) -> Literal["decision", "binary"]:
+    return "decision" if spec.provider == "openrouter" else "binary"
 
 
 def load_optimize_yaml(path: Path) -> dict[str, object]:
@@ -282,7 +338,7 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
         or _mapping(sidecar.get("defaults")).get("goal")
         or "performance"
     )
-    if goal not in {"performance", "cost", "model"}:
+    if goal not in {"performance", "cost", "model", "ladder"}:
         raise SkillGateError(f"Invalid --goal: {goal}", exit_code=2)
 
     if "runs_explicit" in cli:
@@ -351,23 +407,12 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
 
     sidecar_models = _mapping(sidecar.get("models"))
     file_models = _mapping(file_cfg.get("models"))
-    models = dict(sidecar_models)
-    models.update(file_models)
-    optimizer_source: OptimizerSource = "default"
-    if "optimizer" in file_models or "optimizer" in sidecar_models:
-        optimizer_source = "config"
-    if cli.get("optimizer_model"):
-        models["optimizer"] = cli["optimizer_model"]
-        optimizer_source = "flag"
-    if cli.get("held_out_judge"):
-        models["held_out_judge"] = cli["held_out_judge"]
-    if cli.get("variant_model"):
-        models["variant_model"] = cli["variant_model"]
+    models, optimizer_source, variant_source = merge_yaml_models_with_cli(
+        cli, sidecar_models, file_models
+    )
 
     optimizer = parse_role_spec(str(models.get("optimizer", DEFAULT_OPTIMIZER)))
-    held_out_judge = parse_role_spec(
-        str(models.get("held_out_judge", "cursor-agent:grok-4.7-high"))
-    )
+    held_out_judge = parse_held_out_judge(str(models.get("held_out_judge", DEFAULT_HELD_OUT_JUDGE)))
     variant_model = parse_role_spec(str(models.get("variant_model", "claude:claude-haiku-5-5")))
 
     ladder_raw = (
@@ -385,10 +430,17 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
             exit_code=2,
         )
 
-    variants_cfg = _mapping(sidecar.get("variants")) or _mapping(file_cfg.get("variants"))
-    eq_raw = variants_cfg.get("equivalents")
-    eq: list[object] = eq_raw if isinstance(eq_raw, list) else []
-    place_equivalents = tuple(tuple(str(x) for x in row) for row in eq if isinstance(row, list))
+    ladder_rungs = parse_ladder_rungs(ladder, goal=goal)
+    if goal == "ladder" and not ladder_rungs:
+        raise SkillGateError(
+            "--goal ladder requires --model-ladder or model_ladder in config.",
+            exit_code=2,
+        )
+    agent_model, agent_model_source = resolve_agent_model(
+        cli, models, goal=goal, harness=cli.get("harness")
+    )
+    refix_per_rung = bool(cli.get("refix_per_rung"))
+    place_equivalents = parse_place_equivalents(sidecar, file_cfg)
 
     out_is_default = cli.get("out") is None
     warnings: list[str] = []
@@ -444,19 +496,7 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
     else:
         screen = bool(screen_raw)
 
-    agent_run_usd_raw = cli.get("agent_run_usd")
-    if agent_run_usd_raw is None:
-        ar = _mapping(file_cfg.get("defaults")).get("agent_run_usd")
-        if ar is None:
-            ar = _mapping(sidecar.get("defaults")).get("agent_run_usd")
-        agent_run_usd_raw = ar
-    agent_run_usd: float | None
-    if agent_run_usd_raw is not None:
-        agent_run_usd = _coerce_float(agent_run_usd_raw, 0)
-        if agent_run_usd < 0 or agent_run_usd > 50:
-            raise SkillGateError("--agent-run-usd must be between 0 and 50.", exit_code=2)
-    else:
-        agent_run_usd = None
+    agent_run_usd = resolve_agent_run_usd(cli, file_cfg, sidecar)
 
     cache_raw = cli.get("cache")
     if cache_raw is None:
@@ -528,7 +568,8 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
             _coerce_float(_mapping(file_cfg.get("defaults")).get("target_saving"), 0.30),
         ),
         harness=cli.get("harness"),
-        agent_model=cli.get("agent_model"),
+        agent_model=agent_model,
+        agent_model_source=agent_model_source,
         agent_run_usd=agent_run_usd,
         screen=screen,
         cache=cache,
@@ -539,8 +580,11 @@ def build_config(pack: Path, cli: Mapping[str, Any]) -> OptimizeConfig:
         held_out_judge=held_out_judge,
         optimizer=optimizer,
         optimizer_source=optimizer_source,
+        variant_source=variant_source,
         variant_model=variant_model,
         model_ladder=ladder,
+        ladder_rungs=ladder_rungs,
+        refix_per_rung=refix_per_rung,
         place_equivalents=place_equivalents,
         roles=roles,
         roles_source=str(roles_path) if roles_path else "",

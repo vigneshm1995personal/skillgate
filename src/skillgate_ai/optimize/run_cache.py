@@ -53,6 +53,8 @@ class CacheContext:
 
 def held_out_judge_label(cfg: OptimizeConfig) -> str:
     hj = cfg.held_out_judge
+    if hj.provider:
+        return f"{hj.provider}:{hj.model}"
     return f"{hj.cli}:{hj.model}" if hj.cli else hj.model
 
 
@@ -104,7 +106,7 @@ def _run_from_json(
         if f.name not in data:
             continue
         val = data[f.name]
-        if f.name == "outputs" and isinstance(val, list):
+        if f.name in {"outputs", "key_scores"} and isinstance(val, list):
             kwargs[f.name] = tuple(v for v in val if isinstance(v, dict))
         elif f.name in tuple_str_fields and isinstance(val, list):
             kwargs[f.name] = tuple(str(x) for x in val)
@@ -129,6 +131,8 @@ def _second_from_json(data: Mapping[str, Any] | None) -> SecondVerdict | None:
         usd=float(data.get("usd") or 0.0),
         tokens=int(data.get("tokens") or 0),
         estimated=bool(data.get("estimated")),
+        confidence=(float(c) if (c := data.get("confidence")) is not None else None),
+        confidence_source=str(data.get("confidence_source") or "binary"),
     )
 
 

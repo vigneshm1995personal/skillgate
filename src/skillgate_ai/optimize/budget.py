@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -10,12 +10,17 @@ from skillgate_ai.errors import SkillGateError
 from skillgate_ai.history import load_history
 from skillgate_ai.optimize.cases import SplitResult
 from skillgate_ai.optimize.config import Goal, OptimizeConfig
+from skillgate_ai.optimize.ladder_config import LadderRung
 from skillgate_ai.optimize.models import normalize_model_id
 from skillgate_ai.optimize.prices import (
+    JUDGE1_CALL_USD,
+    LEGACY_JUDGE2_CALL_USD,
     AgentPricing,
     PricingSource,
+    second_judge_call_usd,
     usage_cost_usd,
 )
+from skillgate_ai.usage.model import LOCAL_COST_LABEL, SUBSCRIPTION_COST_LABEL
 
 Kind = Literal["agent_run", "judge", "second_judge", "optimizer_turn", "variant"]
 
@@ -60,6 +65,8 @@ class SpendEstimate:
     final_reserve_usd: float
     final_reserve_tokens: int
     agent_pricing: AgentPricing | None = None
+    ladder: tuple[Mapping[str, object], ...] = ()
+    judge2_call_usd: float = LEGACY_JUDGE2_CALL_USD
 
 
 @dataclass(frozen=True)
@@ -88,8 +95,8 @@ class BudgetStop(Exception):
 
 _KIND_EST_USD: dict[Kind, float] = {
     "agent_run": 0.0,
-    "judge": 0.002,
-    "second_judge": 0.027,
+    "judge": JUDGE1_CALL_USD,
+    "second_judge": LEGACY_JUDGE2_CALL_USD,
     "optimizer_turn": UNKNOWN_TURN_USD,
     "variant": 0.00045,
 }
@@ -116,15 +123,30 @@ class SpendLedger:
         self._reserve_usd = 0.0
         self._reserve_tokens = 0
 
-    def _est(self, kind: Kind, *, optimizer_model: str | None = None) -> float:
+    def _est(
+        self,
+        kind: Kind,
+        *,
+        optimizer_model: str | None = None,
+        agent_run_usd: float | None = None,
+    ) -> float:
         if kind == "agent_run":
-            return self.plan.per_run_usd + _KIND_EST_USD["judge"]
+            base = agent_run_usd if agent_run_usd is not None else self.plan.per_run_usd
+            return base + _KIND_EST_USD["judge"]
         if kind == "optimizer_turn" and optimizer_model:
             return optimizer_turn_usd(optimizer_model)
+        if kind == "second_judge":
+            return self.plan.judge2_call_usd
         return _KIND_EST_USD.get(kind, 0.0)
 
-    def check(self, kind: Kind, *, optimizer_model: str | None = None) -> None:
-        est = self._est(kind, optimizer_model=optimizer_model)
+    def check(
+        self,
+        kind: Kind,
+        *,
+        optimizer_model: str | None = None,
+        agent_run_usd: float | None = None,
+    ) -> None:
+        est = self._est(kind, optimizer_model=optimizer_model, agent_run_usd=agent_run_usd)
         if self.cap_usd is not None and self._spent_usd + self._reserve_usd + est > self.cap_usd:
             raise BudgetStop()
         if (
@@ -161,6 +183,84 @@ class SpendLedger:
         }
 
 
+def _ladder_cost_label(pricing: AgentPricing) -> str:
+    if pricing.source == "local":
+        return LOCAL_COST_LABEL
+    if pricing.source == "subscription":
+        return SUBSCRIPTION_COST_LABEL
+    return f"${pricing.per_run_usd:.4f}/run"
+
+
+def _reference_label(cfg: OptimizeConfig, pricing: AgentPricing | None) -> str:
+    harness = cfg.harness or (pricing.harness if pricing else "")
+    model = cfg.agent_model or (pricing.model if pricing else "")
+    return f"{harness}:{model}" if harness else str(model)
+
+
+def _ladder_estimate_extra(
+    cfg: OptimizeConfig,
+    counts: PlanCounts,
+    *,
+    runs: int,
+    reference_usd: float,
+    ladder_pricing: Sequence[tuple[LadderRung, AgentPricing]],
+    reference_pricing: AgentPricing | None,
+    c_j2: float,
+) -> tuple[float, dict[str, float], dict[str, int], tuple[Mapping[str, object], ...]]:
+    if cfg.goal != "ladder" or not ladder_pricing:
+        return 0.0, {}, {}, ()
+    n = runs
+    t, h = counts.T, counts.H
+    f, ft = counts.F, counts.Ft
+    v = f if counts.agent_mode else 0
+    c_j1 = JUDGE1_CALL_USD
+    ref_label = _reference_label(cfg, reference_pricing)
+    fresh_runs = n * h
+    fresh_usd = fresh_runs * (reference_usd + c_j1 + c_j2)
+    ladder_usd = 0.0
+    ladder_agent_runs = 0
+    rows: list[Mapping[str, object]] = []
+    for rung, pricing in ladder_pricing:
+        if rung.label == ref_label:
+            continue
+        rung_runs = n * (t + h) + n * h
+        rung_usd = rung_runs * (pricing.per_run_usd + c_j1) + 2 * n * h * c_j2
+        ladder_usd += rung_usd
+        ladder_agent_runs += rung_runs
+        rows.append(
+            {
+                "rung": rung.label,
+                "harness": rung.harness or cfg.harness,
+                "model": rung.model,
+                "per_run_usd": pricing.per_run_usd,
+                "source": pricing.source,
+                "cost_label": _ladder_cost_label(pricing),
+                "agent_runs": rung_runs,
+                "usd": round(rung_usd, 4),
+            }
+        )
+    refix_usd = 0.0
+    if cfg.refix_per_rung:
+        k_turn = cfg.turns_per_round if counts.agent_mode else 0
+        turn = optimizer_turn_usd(cfg.optimizer.model)
+        per_round = n * (t + v) + n * ft + n * h
+        n_f = 1 if cfg.adaptive_repeats and n > 1 else n
+        final = 2 * n_f * counts.Af
+        for rung, pricing in ladder_pricing:
+            if rung.label == ref_label:
+                continue
+            refix_usd += per_round * (pricing.per_run_usd + c_j1) + k_turn * turn
+            refix_usd += final * (reference_usd + c_j1) + 2 * final * c_j2
+    extra = fresh_usd + ladder_usd + refix_usd
+    breakdown = {
+        "fresh_rerun": round(fresh_usd, 4),
+        "ladder_rungs": round(ladder_usd, 4),
+        "refix": round(refix_usd, 4),
+    }
+    counts_add = {"fresh_agent_runs": fresh_runs, "ladder_agent_runs": ladder_agent_runs}
+    return extra, breakdown, counts_add, tuple(rows)
+
+
 def plan_counts(
     split: SplitResult,
     *,
@@ -188,6 +288,8 @@ def estimate_plan(
     agent_mode: bool | None = None,
     turn_usd: float | None = None,
     agent_pricing: AgentPricing | None = None,
+    ladder_pricing: Sequence[tuple[LadderRung, AgentPricing]] = (),
+    reference_pricing: AgentPricing | None = None,
 ) -> SpendEstimate:
     agent_mode = counts.agent_mode if agent_mode is None else agent_mode
     R_min = 1
@@ -205,14 +307,28 @@ def estimate_plan(
     turns = R_min * K
     variants = R_min * (F + 3) if agent_mode else 0
     c_run = per_run_usd
-    c_j1 = 0.002
-    c_j2 = 0.027
+    c_j1 = JUDGE1_CALL_USD
+    c_j2 = second_judge_call_usd(cfg.held_out_judge)
     if turn_usd is None:
         turn_usd = optimizer_turn_usd(cfg.optimizer.model)
     c_turn = turn_usd
     c_para = 0.0
+    ladder_extra, ladder_bd, ladder_counts, ladder_rows = _ladder_estimate_extra(
+        cfg,
+        counts,
+        runs=N,
+        reference_usd=c_run,
+        ladder_pricing=ladder_pricing,
+        reference_pricing=reference_pricing or agent_pricing,
+        c_j2=c_j2,
+    )
     minimum_usd = (
-        agent_runs * c_run + judge1 * c_j1 + judge2 * c_j2 + turns * c_turn + variants * c_para
+        agent_runs * c_run
+        + judge1 * c_j1
+        + judge2 * c_j2
+        + turns * c_turn
+        + variants * c_para
+        + ladder_extra
     )
     final_reserve = final * (c_run + c_j1) + (2 * n_f * Af + 2 * n_f * S) * c_j2
     breakdown = {
@@ -221,7 +337,16 @@ def estimate_plan(
         "judge2": judge2 * c_j2,
         "turns": turns * c_turn,
         "variants": variants * c_para,
+        **ladder_bd,
     }
+    counts_out = {
+        "agent_runs": agent_runs,
+        "judge1": judge1,
+        "judge2": judge2,
+        "turns": turns,
+        "variants": variants,
+    }
+    counts_out.update(ladder_counts)
     tok = int((agent_runs + judge1 + judge2 + turns + variants) * 50_000)
     return SpendEstimate(
         runs=N,
@@ -232,17 +357,13 @@ def estimate_plan(
         expected_tokens=tok * 2,
         per_run_usd=c_run,
         per_run_source=per_run_source,
-        counts={
-            "agent_runs": agent_runs,
-            "judge1": judge1,
-            "judge2": judge2,
-            "turns": turns,
-            "variants": variants,
-        },
+        counts=counts_out,
         breakdown_usd=breakdown,
         final_reserve_usd=final_reserve,
         final_reserve_tokens=int(final_reserve * 10_000),
         agent_pricing=agent_pricing,
+        ladder=ladder_rows,
+        judge2_call_usd=c_j2,
     )
 
 
@@ -254,6 +375,8 @@ def fit_runs(
     per_run_source: PricingSource,
     agent_mode: bool,
     agent_pricing: AgentPricing | None = None,
+    ladder_pricing: Sequence[tuple[LadderRung, AgentPricing]] = (),
+    reference_pricing: AgentPricing | None = None,
 ) -> tuple[RunsPlan, SpendEstimate]:
     turn = optimizer_turn_usd(cfg.optimizer.model)
     tried: list[tuple[int, float]] = []
@@ -269,6 +392,8 @@ def fit_runs(
             agent_mode=agent_mode,
             turn_usd=turn,
             agent_pricing=agent_pricing,
+            ladder_pricing=ladder_pricing,
+            reference_pricing=reference_pricing,
         )
         tried.append((n, est.minimum_usd))
         usd_ok = cfg.budget_usd is None or est.minimum_usd <= cfg.budget_usd
@@ -318,6 +443,8 @@ def fit_runs(
         agent_mode=agent_mode,
         turn_usd=turn,
         agent_pricing=agent_pricing,
+        ladder_pricing=ladder_pricing,
+        reference_pricing=reference_pricing,
     )
 
 

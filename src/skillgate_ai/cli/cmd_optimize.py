@@ -24,7 +24,7 @@ def _option_from_command_line(ctx: typer.Context, name: str) -> bool:
 def optimize_cmd(
     ctx: typer.Context,
     pack: Path = typer.Argument(..., help="Skill folder with SKILL.md and evals/cases.yaml"),
-    goal: str = typer.Option("performance", "--goal", help="performance | cost | model"),
+    goal: str = typer.Option("performance", "--goal", help="performance | cost | model | ladder"),
     runs: int = typer.Option(3, "--runs", help="Runs per case (1–10; may auto-reduce)"),
     budget: float = typer.Option(5.0, "--budget", help="USD spend cap; 0 needs --budget-tokens"),
     budget_tokens: int | None = typer.Option(None, "--budget-tokens", help="Token spend cap"),
@@ -50,19 +50,38 @@ def optimize_cmd(
         None, "--optimizer-model", help="Optimizer CLI:model"
     ),
     harness: str | None = typer.Option(None, "--harness", help=base._HARNESS_HELP),
-    agent_model: str | None = typer.Option(None, "--agent-model", help="Agent-under-test model"),
+    agent_model: str | None = typer.Option(
+        None,
+        "--agent-model",
+        help=(
+            "Required (or models.agent in evals/optimize.yaml): reference/agent-under-test model"
+        ),
+    ),
     agent_run_usd: float | None = typer.Option(
         None, "--agent-run-usd", help="Override $ per agent-under-test run (0 = unmetered)"
     ),
     judge: str = typer.Option("jev", "--judge", help="Train-scoring judge provider id"),
     held_out_judge: str | None = typer.Option(
-        None, "--held-out-judge", help="Second judge CLI:model"
+        None,
+        "--held-out-judge",
+        help=(
+            "Second judge: openrouter:cloudflare/clef (default, Cloudflare-pinned ZDR) "
+            "or openrouter:cloudflare/clef-flash; clef / clef-flash call Cloudflare "
+            "directly; claude:<model> / cursor-agent:<model> are opt-in reasoning judges"
+        ),
     ),
     variant_model: str | None = typer.Option(
         None, "--variant-model", help="Variant paraphrase CLI:model"
     ),
     model_ladder: str | None = typer.Option(
-        None, "--model-ladder", help="Comma-separated cheaper models"
+        None,
+        "--model-ladder",
+        help="Comma-separated models or harness:model rungs, cheapest first",
+    ),
+    refix_per_rung: bool = typer.Option(
+        False,
+        "--refix-per-rung",
+        help="Ladder: re-run the fix phase for a rung that falls short",
     ),
     candidate: Path | None = typer.Option(None, "--candidate", help="Candidate SKILL.md or dir"),
     roles_file: Path | None = typer.Option(None, "--roles", help="YAML roles sidecar"),
@@ -120,6 +139,7 @@ def optimize_cmd(
         "held_out_judge": held_out_judge,
         "variant_model": variant_model,
         "model_ladder": model_ladder,
+        "refix_per_rung": refix_per_rung,
         "candidate": str(candidate) if candidate else None,
         "roles_file": str(roles_file) if roles_file else None,
         "trap": trap or [],

@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from skillgate_ai.errors import SkillGateError
 from skillgate_ai.optimize.cases import CaseRecord
@@ -14,7 +14,9 @@ from skillgate_ai.optimize.config import RoleSpec
 from skillgate_ai.optimize.layout import OptimizeLayout, guard_cli_turn
 
 if TYPE_CHECKING:
+    from skillgate_ai.config import LLMConfig
     from skillgate_ai.optimize.budget import SpendLedger
+    from skillgate_ai.optimize.config import OptimizeConfig
     from skillgate_ai.optimize.scoring import CaseRun
 
 
@@ -157,6 +159,8 @@ class SecondVerdict:
     usd: float
     tokens: int
     estimated: bool
+    confidence: float | None = None
+    confidence_source: str = "binary"
 
 
 class SecondJudge(Protocol):
@@ -176,7 +180,7 @@ def judge_and_charge(
     ledger.charge(
         LedgerEntry(
             kind="second_judge",
-            usd=float(getattr(run.second, "usd", 0.0) or 0.027),
+            usd=float(getattr(run.second, "usd", 0.0) or ledger.plan.judge2_call_usd),
             tokens=int(getattr(run.second, "tokens", 0) or 0),
             estimated=bool(getattr(run.second, "estimated", True)),
             label=run.case_id,
@@ -286,3 +290,167 @@ def _default_runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
+
+
+BANK_AUTH_HINT = (
+    "Add the token with `skillgate keys set`. Set the account id with "
+    "CLOUDFLARE_ACCOUNT_ID or `skillgate judge provider set clef --account-id <id>`. "
+    "Or pick another --held-out-judge."
+)
+
+OPENROUTER_PINNED_PROVIDER = "Cloudflare"
+OPENROUTER_AUTH_HINT = (
+    "Add your OpenRouter key with `skillgate keys set JEV_API_KEY`. "
+    "Or pick another --held-out-judge."
+)
+
+
+def openrouter_provider_pin() -> dict[str, object]:
+    return {"zdr": True, "only": [OPENROUTER_PINNED_PROVIDER], "allow_fallbacks": False}
+
+
+class BankJudge:
+    def __init__(self, spec: RoleSpec, llm: LLMConfig, *, judge: Any | None = None) -> None:
+        self.spec = spec
+        self.llm = llm
+        self.model_id = spec.model
+        self.provider = spec.provider or "clef"
+        self._judge = judge
+
+    def _account_id(self) -> str:
+        import os
+
+        return (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or self.llm.judge_account_id or "").strip()
+
+    def probe(self) -> None:
+        if self._judge is not None:
+            return
+        if self.provider == "openrouter":
+            if not (self.llm.jev_api_key or "").strip():
+                raise JudgeAuthError(
+                    f"The held-out judge (openrouter:{self.model_id}) needs JEV_API_KEY "
+                    "(your OpenRouter key).",
+                    hint=OPENROUTER_AUTH_HINT,
+                    exit_code=2,
+                )
+            self._judge = self._build()
+            return
+        missing: list[str] = []
+        if not (self.llm.clef_api_key or "").strip():
+            missing.append("CLOUDFLARE_API_TOKEN")
+        if not self._account_id():
+            missing.append("a Cloudflare account id")
+        if missing:
+            need = " and ".join(missing)
+            raise JudgeAuthError(
+                f"The held-out judge ({self.provider}:{self.model_id}) needs {need}.",
+                hint=BANK_AUTH_HINT,
+                exit_code=2,
+            )
+        self._judge = self._build()
+
+    def _build(self):
+        from skillgate_ai.judge_copy import DEFAULT_NAME
+        from skillgate_ai.judge_openai import OutcomeJudge
+
+        if self.provider == "openrouter":
+            from skillgate_ai.judge_providers.jev import OPENROUTER_DECISIONS_URL, JevBackend
+
+            backend = JevBackend(
+                api_key=(self.llm.jev_api_key or "").strip(),
+                base_url=OPENROUTER_DECISIONS_URL,
+                model=self.spec.model,
+                extra_body={"provider": openrouter_provider_pin()},
+                require_provider=OPENROUTER_PINNED_PROVIDER,
+            )
+            return OutcomeJudge(
+                backend,
+                min_confidence=self.llm.judge_min_confidence,
+                why_enabled=False,
+                timeout_sec=self.llm.judge_timeout_sec,
+                display_name=DEFAULT_NAME,
+                provider="openrouter",
+                chosen=True,
+                supports_why=False,
+                supports_confidence=True,
+            )
+        from skillgate_ai.judge_providers.clef import ClefBackend
+
+        key = (self.llm.clef_api_key or "").strip()
+        account = self._account_id()
+        clef_backend = ClefBackend(api_key=key, account_id=account, model=self.spec.model)
+        return OutcomeJudge(
+            clef_backend,
+            min_confidence=self.llm.judge_min_confidence,
+            why_enabled=False,
+            timeout_sec=self.llm.judge_timeout_sec,
+            display_name=DEFAULT_NAME,
+            provider="clef",
+            chosen=True,
+            supports_why=False,
+            supports_confidence=False,
+        )
+
+    def verdict(self, rec: CaseRecord, run: CaseRun) -> SecondVerdict:
+        if self._judge is None:
+            self.probe()
+        judge = self._judge
+        if judge is None:
+            raise JudgeAuthError("Held-out judge unavailable.", exit_code=2)
+        golden: dict[str, object] = {
+            "kind": "text",
+            "body": golden_text(rec)[:20000] or None,
+        }
+        if rec.case.pass_rubric is not None:
+            rubric = str(rec.case.pass_rubric).strip()
+            if rubric:
+                golden["pass_rubric"] = rubric
+        payload = judge.judge(rec.case.prompt, list(run.outputs), "", golden=golden)
+        usd, tokens, estimated = self._cost(payload.get("usage"))
+        status = str(payload.get("status") or "")
+        reasons = [str(r) for r in (payload.get("reasons") or []) if str(r)]
+        if status == "completed":
+            passed = bool(payload.get("passed"))
+            reason = "; ".join(reasons) or ("passed" if passed else "failed")
+            if self.provider == "openrouter":
+                from skillgate_ai.optimize.confidence import key_scores_from_judge, run_score
+
+                conf, src = run_score(passed, False, key_scores_from_judge(payload))
+                return SecondVerdict(passed, reason, False, usd, tokens, estimated, conf, src)
+            return SecondVerdict(passed, reason, False, usd, tokens, estimated)
+        reason = reasons[0] if reasons else "judge errored"
+        return SecondVerdict(False, reason, True, usd, tokens, estimated)
+
+    def _cost(self, raw: object) -> tuple[float, int, bool]:
+        from skillgate_ai.optimize.prices import second_judge_call_usd, second_judge_usage_usd
+        from skillgate_ai.usage import usage_from_mapping
+
+        u = usage_from_mapping(raw)
+        if u is not None and (u.cost_usd is not None or u.tokens_in is not None):
+            tin = int(u.tokens_in or 0)
+            tout = int(u.tokens_out or 0)
+            usd = (
+                float(u.cost_usd)
+                if u.cost_usd is not None
+                else second_judge_usage_usd(self.spec, tin, tout)
+            )
+            if usd > 0:
+                return usd, tin + tout, False
+        est = second_judge_call_usd(self.spec)
+        return est, 0, True
+
+
+def make_second_judge(
+    cfg: OptimizeConfig,
+    layout: OptimizeLayout,
+    *,
+    llm: LLMConfig | None = None,
+) -> SecondJudge:
+    spec = cfg.held_out_judge
+    if spec.provider is not None:
+        if llm is None:
+            from skillgate_ai.optimize.models import default_llm_config
+
+            llm = default_llm_config()
+        return BankJudge(spec, llm)
+    return CliJudge(spec, layout, bin_path=cfg.cursor_agent_bin)

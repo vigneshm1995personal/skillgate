@@ -19,6 +19,7 @@ from skillgate_ai.optimize.budget import (
     plan_counts,
 )
 from skillgate_ai.optimize.cases import check_coverage, records_from_pack, split_cases
+from skillgate_ai.optimize.confidence import CaseConfidence
 from skillgate_ai.optimize.config import OptimizeConfig, default_project_for_pack
 from skillgate_ai.optimize.diff_gate import check_candidate_shape, combined_diff
 from skillgate_ai.optimize.editable import (
@@ -45,7 +46,7 @@ from skillgate_ai.optimize.plan import build_plan, print_plan
 from skillgate_ai.optimize.prices import resolve_agent_pricing
 from skillgate_ai.optimize.report import Label, build_report, output_files, write_outputs
 from skillgate_ai.optimize.scoring import CaseRun, Scorer
-from skillgate_ai.optimize.second_judge import CliJudge, JudgeAuthError, SecondJudge
+from skillgate_ai.optimize.second_judge import JudgeAuthError, SecondJudge, make_second_judge
 from skillgate_ai.optimize.sweep import sibling_guard_cases
 from skillgate_ai.optimize.vault_cases import build_confirm_variants, build_final_variants
 from skillgate_ai.workspace_guard import WorkspaceEscapeError
@@ -61,6 +62,7 @@ class Candidate:
     hypothesis: str
     general_rule: str
     model: str | None = None
+    harness: str | None = None
 
 
 @dataclass
@@ -95,6 +97,16 @@ class OptimizeState:
     optimizer_cost_estimated: bool = False
     screen_log: list = field(default_factory=list)
     run_store: Any | None = None
+    bars: dict[str, object] = field(default_factory=dict)
+    ref_conf: dict[str, dict[str, CaseConfidence]] = field(default_factory=dict)
+    fix_reference_runs: list[CaseRun] = field(default_factory=list)
+    confidence_targets: list = field(default_factory=list)
+    phase_rung: Any | None = None
+    ladder: dict[str, object] | None = None
+    overfitting: dict[str, object] | None = None
+    fresh_runs: list[CaseRun] = field(default_factory=list)
+    ladder_pricing: list = field(default_factory=list)
+    reference_pricing: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -128,7 +140,7 @@ def preflight(cfg: OptimizeConfig, *, judge2: SecondJudge | None = None) -> Opti
         )
     layout = create_layout(cfg.pack, default_project_for_pack(cfg.pack), cfg.out)
     if judge2 is None:
-        judge2 = CliJudge(cfg.held_out_judge, layout, bin_path=cfg.cursor_agent_bin)
+        judge2 = make_second_judge(cfg, layout)
     judge2.probe()
     agent_mode = cfg.candidate_path is None
     siblings_preview = sibling_guard_cases(
@@ -143,11 +155,23 @@ def preflight(cfg: OptimizeConfig, *, judge2: SecondJudge | None = None) -> Opti
     if not pricing.subscription and cfg.agent_run_usd is None:
         hist = per_run_from_history(cfg.pack, cfg.agent_model, subscription=False)
     pricing = resolve_agent_pricing(cfg, llm, history_usd=hist)
-    if pricing.model_source == "harness_default" and not pricing.subscription:
-        warnings.append(
-            f"Agent model not set; priced as {pricing.model} (metered). "
-            "Pass --agent-model or --agent-run-usd."
-        )
+    ladder_pricing: list = []
+    reference_pricing = pricing
+    if cfg.goal == "ladder":
+        from skillgate_ai.optimize import ladder as ladder_mod
+
+        ladder_pricing = [
+            (rung, ladder_mod.rung_pricing(cfg, rung, llm, history_usd=None))
+            for rung in cfg.ladder_rungs
+        ]
+        labels = [r.label for r, _p in ladder_pricing]
+        metered_prices = [
+            p.per_run_usd for _r, p in ladder_pricing if p.source not in {"local", "subscription"}
+        ]
+        if len(metered_prices) > 1 and any(
+            metered_prices[i] > metered_prices[i + 1] for i in range(len(metered_prices) - 1)
+        ):
+            warnings.append("Ladder is not cheapest-first by estimated price: " + ", ".join(labels))
     runs_plan, estimate = fit_runs(
         cfg,
         counts,
@@ -155,6 +179,8 @@ def preflight(cfg: OptimizeConfig, *, judge2: SecondJudge | None = None) -> Opti
         per_run_source=pricing.source,
         agent_mode=agent_mode,
         agent_pricing=pricing,
+        ladder_pricing=ladder_pricing,
+        reference_pricing=reference_pricing,
     )
     weakened = list(cfg.weakened_gates)
     if runs_plan.effective < 3:
@@ -172,6 +198,8 @@ def preflight(cfg: OptimizeConfig, *, judge2: SecondJudge | None = None) -> Opti
     write_eval_judge(layout, cfg.judge, source_project=default_project_for_pack(cfg.pack))
     state = OptimizeState(
         cfg=cfg,
+        ladder_pricing=ladder_pricing,
+        reference_pricing=reference_pricing,
         layout=layout,
         normalization=norm,
         editable=editable,
@@ -250,10 +278,10 @@ def evaluate_candidate(state, cand, scorer, judge2, *, train_runs=None) -> GateO
     confirm_recs = [r for r in state.all_records if r.origin == "confirm"]
     runs_n = state.runs.effective if train_runs is None else train_runs
     if train_recs:
-        train_cand = scorer.score(cand.files, train_recs, model=cand.model)
+        train_cand = scorer.score(cand.files, train_recs, model=cand.model, harness=cand.harness)
         confirm: list = []
         if confirm_recs:
-            confirm = scorer.score(cand.files, confirm_recs, model=cand.model)
+            confirm = scorer.score(cand.files, confirm_recs, model=cand.model, harness=cand.harness)
         win = win_gate(
             state.cfg.goal,
             state.baseline,
@@ -265,9 +293,15 @@ def evaluate_candidate(state, cand, scorer, judge2, *, train_runs=None) -> GateO
         )
         if not win.accepted:
             return win
+        if state.cfg.goal == "ladder":
+            from skillgate_ai.optimize import ladder as ladder_mod
+
+            cwin = ladder_mod.confidence_win(state, train_cand)
+            if not cwin.accepted:
+                return cwin
         held_recs = [r for r in state.all_records if r.split == "held_out"]
         if held_recs:
-            held_cand = scorer.score(cand.files, held_recs, model=cand.model)
+            held_cand = scorer.score(cand.files, held_recs, model=cand.model, harness=cand.harness)
             for run in held_cand:
                 rec = next(r for r in held_recs if r.id == run.case_id)
                 from skillgate_ai.optimize.second_judge import judge_and_charge
@@ -276,6 +310,12 @@ def evaluate_candidate(state, cand, scorer, judge2, *, train_runs=None) -> GateO
             held = held_out_gate(state.baseline, held_cand, state.all_records)
             if not held.accepted:
                 return held
+            if state.cfg.goal == "ladder":
+                from skillgate_ai.optimize import ladder as ladder_mod
+
+                ch = ladder_mod.confidence_held_out(state, held_cand)
+                if not ch.accepted:
+                    return ch
     return GateOutcome(True, ReasonCode.OK, "evaluate", {})
 
 
@@ -319,6 +359,9 @@ def _finalize_outputs(
     report["label"] = label
     report["exit_code"] = exit_code
     outs = output_files(state.editable, final_files)
+    pending_rungs = getattr(state, "pending_rung_writes", None)
+    if isinstance(pending_rungs, dict) and pending_rungs:
+        outs = {**outs, **pending_rungs}
     report["outputs"] = sorted(
         list(outs.keys()) + ["optimized/combined.diff", "report.md", "report.json"]
     )
@@ -369,7 +412,7 @@ def run_optimize(cfg, *, runner=run_check, judge2=None, agent=None, echo=print):
     if cfg.dry_run:
         shutil.rmtree(state.layout.run_root, ignore_errors=True)
         return OptimizeOutcome(None, 0, None, build_plan(state), None)
-    judge2 = judge2 or CliJudge(cfg.held_out_judge, state.layout, bin_path=cfg.cursor_agent_bin)
+    judge2 = judge2 or make_second_judge(cfg, state.layout)
     baseline_sha = candidate_sha(state.editable.files)
     store = None
     if cfg.cache:
@@ -408,6 +451,10 @@ def run_optimize(cfg, *, runner=run_check, judge2=None, agent=None, echo=print):
                 snap_before=snap_before,
             )
         _second_judge_held_out(state, judge2)
+        if cfg.goal == "ladder":
+            from skillgate_ai.optimize import ladder as ladder_mod
+
+            ladder_mod.init_confidence(state)
         if cfg.candidate_path:
             files = load_candidate(cfg.candidate_path, state.editable, pack=cfg.pack)
             cand = Candidate(
@@ -514,6 +561,20 @@ def run_optimize(cfg, *, runner=run_check, judge2=None, agent=None, echo=print):
             final_files=dict(state.editable.files),
             snap_before=snap_before,
         )
+    if cfg.goal == "ladder":
+        from skillgate_ai.optimize import ladder as ladder_mod
+
+        label, exit_code, fin_files = ladder_mod.finish_ladder_goal(
+            state,
+            scorer,
+            judge2,
+            final_files=final_files,
+            label=label,
+            exit_code=exit_code,
+            agent=agent,
+            echo=echo,
+        )
+        final_files = dict(fin_files)
     state.status = "done"
     return _finalize_outputs(
         state,
